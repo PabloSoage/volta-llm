@@ -12,7 +12,8 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SRC=${1:-$ROOT/llama.cpp}
-UPSTREAM=$(cat "$ROOT/UPSTREAM")
+UPSTREAM_COMMIT=59b716523f1ba73be12a9f0f51eb4c072b7fa523   # pinned llama.cpp commit the patches apply to
+UPSTREAM=$UPSTREAM_COMMIT
 CUDA_HOME=${CUDA_HOME:-/usr/local/cuda-12.9}
 HOST_CXX=${HOST_CXX:-g++-14}
 HOST_CC=${HOST_CXX/g++/gcc}

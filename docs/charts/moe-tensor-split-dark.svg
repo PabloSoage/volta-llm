@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 282" width="880" height="282" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<rect width="880" height="282" rx="8" fill="#1a1a19"/>
+<text x="24" y="34" font-size="17" font-weight="600" fill="#f0efec">MoE bigger than VRAM: all 4 GPUs at once</text>
+<text x="24" y="56" font-size="13" fill="#c3c2b7">Qwen3.8-Flash-Next (177B MoE, 104 GiB, experts in system RAM) · prefill tokens/s, higher is better</text>
+<line x1="230.0" x2="230.0" y1="78" y2="220" stroke="#55544f" stroke-width="1"/>
+<text x="230.0" y="236" font-size="11" text-anchor="middle" fill="#c3c2b7">0</text>
+<line x1="316.2" x2="316.2" y1="78" y2="220" stroke="#33332f" stroke-width="1"/>
+<text x="316.2" y="236" font-size="11" text-anchor="middle" fill="#c3c2b7">100</text>
+<line x1="402.3" x2="402.3" y1="78" y2="220" stroke="#33332f" stroke-width="1"/>
+<text x="402.3" y="236" font-size="11" text-anchor="middle" fill="#c3c2b7">200</text>
+<line x1="488.5" x2="488.5" y1="78" y2="220" stroke="#33332f" stroke-width="1"/>
+<text x="488.5" y="236" font-size="11" text-anchor="middle" fill="#c3c2b7">300</text>
+<line x1="574.6" x2="574.6" y1="78" y2="220" stroke="#33332f" stroke-width="1"/>
+<text x="574.6" y="236" font-size="11" text-anchor="middle" fill="#c3c2b7">400</text>
+<line x1="660.8" x2="660.8" y1="78" y2="220" stroke="#33332f" stroke-width="1"/>
+<text x="660.8" y="236" font-size="11" text-anchor="middle" fill="#c3c2b7">500</text>
+<line x1="746.9" x2="746.9" y1="78" y2="220" stroke="#33332f" stroke-width="1"/>
+<text x="746.9" y="236" font-size="11" text-anchor="middle" fill="#c3c2b7">600</text>
+<text x="218" y="105.5" font-size="13" text-anchor="end" fill="#c3c2b7" >tensor split, upstream</text>
+<path d="M230.0,84.0 H378.5 Q382.5,84.0 382.5,88.0 V114.0 Q382.5,118.0 378.5,118.0 H230.0 Z" fill="#d95926"/>
+<text x="390.5" y="105.5" font-size="13" font-weight="600" fill="#f0efec">177</text>
+<text x="218" y="153.5" font-size="13" text-anchor="end" fill="#c3c2b7" >layer split, upstream</text>
+<path d="M230.0,132.0 H655.9 Q659.9,132.0 659.9,136.0 V162.0 Q659.9,166.0 655.9,166.0 H230.0 Z" fill="#d95926"/>
+<text x="667.9" y="153.5" font-size="13" font-weight="600" fill="#f0efec">499</text>
+<text x="218" y="201.5" font-size="13" text-anchor="end" fill="#f0efec" font-weight="600">tensor split, volta-llm</text>
+<path d="M230.0,180.0 H728.3 Q732.3,180.0 732.3,184.0 V210.0 Q732.3,214.0 728.3,214.0 H230.0 Z" fill="#3987e5"/>
+<text x="740.3" y="201.5" font-size="13" font-weight="600" fill="#f0efec">583</text>
+<text x="24" y="270" font-size="11" fill="#c3c2b7">llama-bench pp2048 at empty context · layer split shown at its best ubatch (4096)</text>
+</svg>

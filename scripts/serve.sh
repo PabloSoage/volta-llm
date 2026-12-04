@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Launch llama-server with the measured best settings for a model on 4x V100-16GB + ~90 GiB RAM.
+# Launch llama-server with the measured best settings for a model on 4x V100-16GB with ~90 GiB of RAM.
 #
 #   scripts/serve.sh glm|flash-next|flash-next-tensor|qwen27b MODEL.gguf [extra llama-server args]
 #
 # Every run is wrapped in a memory-capped scope: pinned host buffers cannot be swapped, and an
-# overcommitted load livelocks the machine instead of failing (see docs/memory-safety.md).
+# overcommitted load livelocks the machine instead of failing (see README, "Running").
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${BIN:-$ROOT/llama.cpp/build/bin}

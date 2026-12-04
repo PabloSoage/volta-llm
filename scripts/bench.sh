@@ -4,8 +4,8 @@
 #   scripts/bench.sh MODEL.gguf OUT.log [llama-bench placement args...]
 #
 # Examples:
-#   scripts/bench.sh glm.gguf glm.log -sm layer -fitt 1024 -fitc 262144 -ub 2048
-#   scripts/bench.sh fn.gguf fn.log -sm tensor -ngl 99 -ncmoe 28 -ot per_layer_token_embd=CPU -ub 2048
+#   scripts/bench.sh model.gguf out.log -sm layer -fitt 1024 -fitc 262144 -ub 2048
+#   scripts/bench.sh model.gguf fn.log -sm tensor -ngl 99 -ncmoe 28 -ot per_layer_token_embd=CPU -ub 2048
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${BIN:-$ROOT/llama.cpp/build/bin}
