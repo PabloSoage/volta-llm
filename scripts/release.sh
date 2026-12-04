@@ -17,7 +17,7 @@ mkdir -p "$ROOT/dist"
 docker run --rm -v "$ROOT":/volta-llm -e NAME="$NAME" -e JOBS="$JOBS" -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" "$IMAGE" bash -euo pipefail -c '
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y -qq git cmake g++ libnccl2 libnccl-dev xz-utils patchelf > /dev/null
+    apt-get install -y -qq --allow-change-held-packages git cmake g++ libnccl2 libnccl-dev xz-utils patchelf > /dev/null
     git clone -q https://github.com/ggml-org/llama.cpp /src
     cd /src
     git checkout -q "$(grep -oP "(?<=^UPSTREAM_COMMIT=)[0-9a-f]+" /volta-llm/scripts/build.sh)"
