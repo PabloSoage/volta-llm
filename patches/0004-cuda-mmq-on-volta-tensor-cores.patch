@@ -1,0 +1,499 @@
+From 40d2cc514e6a6eeb1c052a35d15eeb4427a53795 Mon Sep 17 00:00:00 2001
+From: Pablo Soage <p.soage@udc.es>
+Date: Fri, 4 Dec 2026 20:24:04 +0100
+Subject: [PATCH] cuda: MMQ on Volta tensor cores (HMMA m8n8k4 with exact
+ int8->fp16 conversion) for q8_0, q8_0_16, q8_1 and q4_K dot products
+
+---
+ ggml/src/ggml-cuda/mmq-volta.cuh | 341 +++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mmq.cuh       |  49 ++---
+ 2 files changed, 358 insertions(+), 32 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/mmq-volta.cuh
+
+diff --git a/ggml/src/ggml-cuda/mmq-volta.cuh b/ggml/src/ggml-cuda/mmq-volta.cuh
+new file mode 100644
+index 0000000..d2de15c
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmq-volta.cuh
+@@ -0,0 +1,341 @@
++#pragma once
++
++// MMQ on Volta (sm_70) tensor cores.
++//
++// Volta has no int8 MMA, so upstream runs MMQ on dp4a. This file keeps the dp4a shared memory tile layout and
++// replaces only the dot products: each warp converts int8 tile values to FP16 in registers and multiplies 32x8
++// output blocks with HMMA m8n8k4 (FP32 accumulate), one quantization block at a time, then applies the block
++// scales exactly like the dp4a code.
++//
++// The integer part is exact: |q| <= 128, so a product is <= 2^14 and a 32-element block sums to < 2^20,
++// within the 24-bit FP32 mantissa. Results match dp4a up to the order of the floating-point scale math.
++//
++// Work split: the I x J output tile is cut into (I/32) x (J/8) blocks of 32x8, block b = threadIdx.y + nwarps*t.
++// nwarps % (I/32) == 0 keeps each warp on one 32-row slice, so its A fragments are converted once per
++// K block and reused for all of its J blocks.
++
++#include "mma.cuh"
++
++using namespace ggml_cuda_mma;
++
++template <ggml_type type, int J, bool fallback>
++static constexpr __device__ bool ggml_cuda_mmq_volta_ok() {
++    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
++    constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
++    constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
++    return warp_size == 32 && I % 32 == 0 && J % 8 == 0 && nwarps % (I/32) == 0 && ((I/32)*(J/8)) % nwarps == 0;
++}
++
++#if defined(VOLTA_MMA_AVAILABLE)
++
++typedef tile<32, 4, half2>                               volta_tile_A;
++typedef tile< 8, 4, half2, DATA_LAYOUT_I_MAJOR_MIRRORED> volta_tile_B;
++typedef tile<32, 8, float>                               volta_tile_C;
++
++// 4 signed int8 -> 2 half2, exact: 0x64XX is the FP16 value 1024 + XX, and (q ^ 0x80) = q + 128.
++static __device__ __forceinline__ void volta_i8x4_to_h2(const int v, half2 & lo, half2 & hi) {
++    const uint32_t u = (uint32_t) v ^ 0x80808080u;
++    const uint32_t a = __byte_perm(u, 0x64646464u, 0x4140);
++    const uint32_t b = __byte_perm(u, 0x64646464u, 0x4342);
++    const half2 bias = __half2half2(__ushort_as_half(0x6480)); // 1152 = 1024 + 128
++    lo = __hsub2(*(const half2 *) &a, bias);
++    hi = __hsub2(*(const half2 *) &b, bias);
++}
++
++// 4 unsigned 4-bit values stored one per byte (0..15) -> 2 half2, exact.
++static __device__ __forceinline__ void volta_u8x4_to_h2(const int v, half2 & lo, half2 & hi) {
++    const uint32_t a = __byte_perm((uint32_t) v, 0x64646464u, 0x4140);
++    const uint32_t b = __byte_perm((uint32_t) v, 0x64646464u, 0x4342);
++    const half2 bias = __half2half2(__ushort_as_half(0x6400)); // 1024
++    lo = __hsub2(*(const half2 *) &a, bias);
++    hi = __hsub2(*(const half2 *) &b, bias);
++}
++
++// 8 consecutive int8 (2 ints) -> one A or B fragment (k = 0..7).
++template <typename T>
++static __device__ __forceinline__ void volta_load_i8(T & t, const int * __restrict__ p) {
++    volta_i8x4_to_h2(p[0], t.x[0], t.x[1]);
++    volta_i8x4_to_h2(p[1], t.x[2], t.x[3]);
++}
++
++#endif // defined(VOLTA_MMA_AVAILABLE)
++
++#define VOLTA_MMQ_PREAMBLE(TXS_TYPE)                                                                             \
++    constexpr int warp_size = ggml_cuda_get_physical_warp_size();                                               \
++    constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;          \
++    constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);                             \
++    constexpr int nblk      = (I/32)*(J/8)/nwarps;                                                               \
++    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(TXS_TYPE, I);                                         \
++    GGML_UNUSED(txs);                                                                                            \
++    const int iblk = threadIdx.y % (I/32);                                                                       \
++    const int i_a  = 32*iblk + volta_tile_A::get_i(0);
++
++// Q8_0-like tiles (Q8_0, IQ3_S, IQ4_XS, IQ4_NL, ...): 32-element blocks, one float scale per block on each side.
++template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_volta(
++        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
++#if defined(VOLTA_MMA_AVAILABLE)
++    VOLTA_MMQ_PREAMBLE(GGML_TYPE_Q8_0)
++    const int   * x_qs = (const int   *) x;
++    const float * x_df = (const float *) x_qs + txs.qs;
++    const int   * y_qs = (const int   *) y + 4;
++    const float * y_df = (const float *) y;
++
++#pragma unroll
++    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
++        const int k0 = k00 + k01;
++
++        volta_tile_A A[QI8_0/2];
++#pragma unroll
++        for (int s = 0; s < QI8_0/2; ++s) {
++            volta_load_i8(A[s], &x_qs[i_a*(2*MMQ_TILE_NE_K + 1) + k0 + 2*s]);
++        }
++
++#pragma unroll
++        for (int t = 0; t < nblk; ++t) {
++            const int jblk = (threadIdx.y + nwarps*t) / (I/32);
++            const int j_b  = 8*jblk + volta_tile_B::get_i(0);
++
++            volta_tile_C C;
++#pragma unroll
++            for (int s = 0; s < QI8_0/2; ++s) {
++                volta_tile_B B;
++                volta_load_i8(B, &y_qs[j_b*MMQ_TILE_Y_K + k01 + 2*s]);
++                mma(C, A[s], B);
++            }
++
++#pragma unroll
++            for (int l = 0; l < volta_tile_C::ne; ++l) {
++                const int i = 32*iblk + volta_tile_C::get_i(l);
++                const int j = 8*jblk  + volta_tile_C::get_j(l);
++                sum[t*volta_tile_C::ne + l] += C.x[l] *
++                    x_df[i*(2*MMQ_TILE_NE_K/QI8_0) + i/(QI8_0/2) + k0/QI8_0] * y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(x, y, sum, k00);
++    NO_DEVICE_CODE;
++#endif // defined(VOLTA_MMA_AVAILABLE)
++}
++
++// Q8_0_16-like tiles (IQ2_S, IQ2_XS, Q3_K, ...): 16-element sub-blocks with their own scale on the x side.
++template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_volta(
++        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
++#if defined(VOLTA_MMA_AVAILABLE)
++    VOLTA_MMQ_PREAMBLE(type)
++    const int   * x_qs = (const int   *) x;
++    const float * x_df = (const float *) x_qs + txs.qs;
++    const int   * y_qs = (const int   *) y + 4;
++    const float * y_df = (const float *) y;
++
++#pragma unroll
++    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
++        const int k0 = k00 + k01;
++
++        volta_tile_A A[QI8_0/2];
++#pragma unroll
++        for (int s = 0; s < QI8_0/2; ++s) {
++            volta_load_i8(A[s], &x_qs[i_a*(2*MMQ_TILE_NE_K + 1) + k0 + 2*s]);
++        }
++
++#pragma unroll
++        for (int t = 0; t < nblk; ++t) {
++            const int jblk = (threadIdx.y + nwarps*t) / (I/32);
++            const int j_b  = 8*jblk + volta_tile_B::get_i(0);
++
++            volta_tile_C C[2]; // one per 16-element half block
++#pragma unroll
++            for (int s = 0; s < QI8_0/2; ++s) {
++                volta_tile_B B;
++                volta_load_i8(B, &y_qs[j_b*MMQ_TILE_Y_K + k01 + 2*s]);
++                mma(C[s/2], A[s], B);
++            }
++
++#pragma unroll
++            for (int l = 0; l < volta_tile_C::ne; ++l) {
++                const int i = 32*iblk + volta_tile_C::get_i(l);
++                const int j = 8*jblk  + volta_tile_C::get_j(l);
++                const float * d8_0 = &x_df[i*(2*MMQ_TILE_NE_K*2/QI8_0) + i/(QI8_0/4) + k0/(QI8_0/2)];
++                sum[t*volta_tile_C::ne + l] += (d8_0[0]*C[0].x[l] + d8_0[1]*C[1].x[l]) * y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(x, y, sum, k00);
++    NO_DEVICE_CODE;
++#endif // defined(VOLTA_MMA_AVAILABLE)
++}
++
++// Q8_1-like tiles (Q4_1, Q5_1, MXFP4 in dp4a layout): 32-element blocks with (d, m) on x and (d, s) on y.
++template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_1_q8_1_volta(
++        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
++#if defined(VOLTA_MMA_AVAILABLE)
++    VOLTA_MMQ_PREAMBLE(GGML_TYPE_Q5_1)
++    const int   * x_qs = (const int   *) x;
++    const half2 * x_dm = (const half2 *) x_qs + txs.qs;
++    const int   * y_qs = (const int   *) y + 4;
++    const half2 * y_ds = (const half2 *) y;
++
++#pragma unroll
++    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += VDR_Q8_0_Q8_1_MMQ) {
++        const int k0 = k00 + k01;
++
++        volta_tile_A A[QI8_1/2];
++#pragma unroll
++        for (int s = 0; s < QI8_1/2; ++s) {
++            volta_load_i8(A[s], &x_qs[i_a*(2*MMQ_TILE_NE_K + 1) + k0 + 2*s]);
++        }
++
++#pragma unroll
++        for (int t = 0; t < nblk; ++t) {
++            const int jblk = (threadIdx.y + nwarps*t) / (I/32);
++            const int j_b  = 8*jblk + volta_tile_B::get_i(0);
++
++            volta_tile_C C;
++#pragma unroll
++            for (int s = 0; s < QI8_1/2; ++s) {
++                volta_tile_B B;
++                volta_load_i8(B, &y_qs[j_b*MMQ_TILE_Y_K + k01 + 2*s]);
++                mma(C, A[s], B);
++            }
++
++#pragma unroll
++            for (int l = 0; l < volta_tile_C::ne; ++l) {
++                const int i = 32*iblk + volta_tile_C::get_i(l);
++                const int j = 8*jblk  + volta_tile_C::get_j(l);
++                const float2 dm = __half22float2(x_dm[i*(MMQ_TILE_NE_K/QI5_1) + i/QI5_1 + k0/QI8_1]);
++                const float2 ds = __half22float2(y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]);
++                sum[t*volta_tile_C::ne + l] += C.x[l]*dm.x*ds.x + dm.y*ds.y;
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(x, y, sum, k00);
++    NO_DEVICE_CODE;
++#endif // defined(VOLTA_MMA_AVAILABLE)
++}
++
++// Q4_K: packed 4-bit values (low nibbles = first 32-element block, high nibbles = second), 6-bit scales and mins.
++template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q4_K_q8_1_volta(
++        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
++#if defined(VOLTA_MMA_AVAILABLE)
++    VOLTA_MMQ_PREAMBLE(GGML_TYPE_Q4_K)
++    const int   * x_qs = (const int   *) x;
++    const half2 * x_dm = (const half2 *) x_qs + txs.qs;
++    const int   * x_sc = (const int   *) x_dm + txs.dm;
++    const int   * y_qs = (const int   *) y + 4;
++    const half2 * y_ds = (const half2 *) y;
++
++#pragma unroll
++    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR4_K*VDR_Q4_K_Q8_1_MMQ) {
++        const int k0 = k00 + k01;
++
++        // A[h][s]: half block h (low/high nibbles), k step s
++        volta_tile_A A[2][QI8_1/2];
++#pragma unroll
++        for (int s = 0; s < QI8_1/2; ++s) {
++            const int v0 = x_qs[i_a*(MMQ_TILE_NE_K + 1) + k0/2 + 2*s + 0];
++            const int v1 = x_qs[i_a*(MMQ_TILE_NE_K + 1) + k0/2 + 2*s + 1];
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++                volta_u8x4_to_h2((v0 >> (4*h)) & 0x0F0F0F0F, A[h][s].x[0], A[h][s].x[1]);
++                volta_u8x4_to_h2((v1 >> (4*h)) & 0x0F0F0F0F, A[h][s].x[2], A[h][s].x[3]);
++            }
++        }
++
++#pragma unroll
++        for (int t = 0; t < nblk; ++t) {
++            const int jblk = (threadIdx.y + nwarps*t) / (I/32);
++            const int j_b  = 8*jblk + volta_tile_B::get_i(0);
++
++            volta_tile_C C[2];
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++#pragma unroll
++                for (int s = 0; s < QI8_1/2; ++s) {
++                    volta_tile_B B;
++                    volta_load_i8(B, &y_qs[j_b*MMQ_TILE_Y_K + k01 + h*QI8_1 + 2*s]);
++                    mma(C[h], A[h][s], B);
++                }
++            }
++
++#pragma unroll
++            for (int l = 0; l < volta_tile_C::ne; ++l) {
++                const int i = 32*iblk + volta_tile_C::get_i(l);
++                const int j = 8*jblk  + volta_tile_C::get_j(l);
++                const uint8_t * sc = (const uint8_t *) &x_sc[i*(MMQ_TILE_NE_K/8) + i/8 + k0/32] + 2*(k01/16);
++                const uint8_t * m  = sc + 8;
++                const float2 dm4 = __half22float2(x_dm[i]);
++                float sumf_d = 0.0f;
++                float sumf_m = 0.0f;
++#pragma unroll
++                for (int h = 0; h < 2; ++h) {
++                    const float2 ds8 = __half22float2(y_ds[j*MMQ_TILE_Y_K + k01/QI8_1 + h]);
++                    sumf_d += ds8.x * (sc[h] * C[h].x[l]);
++                    sumf_m += ds8.y *  m[h];
++                }
++                sum[t*volta_tile_C::ne + l] += dm4.x*sumf_d - dm4.y*sumf_m;
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(x, y, sum, k00);
++    NO_DEVICE_CODE;
++#endif // defined(VOLTA_MMA_AVAILABLE)
++}
++
++// Write-back for accumulators in the Volta 32x8 block layout above.
++template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __device__ __forceinline__ void ggml_cuda_mmq_write_back_volta(
++        const float * __restrict__ sum, const int32_t * __restrict__ ids_dst, float * __restrict__ dst,
++        const float * __restrict__ y_scale, const int stride, const int i_max, const int j_sup,
++        const ggml_glu_op glu_op, const float glu_limit, const float * __restrict__ x_scale, const float * __restrict__ gate_scale) {
++#if defined(VOLTA_MMA_AVAILABLE)
++    GGML_UNUSED_VARS(glu_op, glu_limit, gate_scale);
++    // NVFP4 weight scale (per tensor, or of the expert of this tile), 1 without.
++    const float scale = type == GGML_TYPE_NVFP4 && x_scale ? *x_scale : 1.0f;
++    const bool y_scale_used = type == GGML_TYPE_NVFP4 && y_scale != nullptr;
++    GGML_UNUSED(y_scale_used);
++    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
++    constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / warp_size;
++    constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
++    constexpr int nblk      = (I/32)*(J/8)/nwarps;
++    const int iblk = threadIdx.y % (I/32);
++
++#pragma unroll
++    for (int t = 0; t < nblk; ++t) {
++        const int jblk = (threadIdx.y + nwarps*t) / (I/32);
++#pragma unroll
++        for (int l = 0; l < volta_tile_C::ne; ++l) {
++            const int i = 32*iblk + volta_tile_C::get_i(l);
++            const int j = 8*jblk  + volta_tile_C::get_j(l);
++            if (j >= j_sup || (fallback && i > i_max)) {
++                continue;
++            }
++            float value = sum[t*volta_tile_C::ne + l];
++            if constexpr (type == GGML_TYPE_NVFP4) {
++                if (y_scale_used) {
++                    value *= y_scale[j];
++                }
++            }
++            dst[ids_dst[j]*stride + i] = value * scale;
++        }
++    }
++#else
++    GGML_UNUSED_VARS(sum, ids_dst, dst, y_scale, stride, i_max, j_sup, glu_op, glu_limit, x_scale, gate_scale);
++    NO_DEVICE_CODE;
++#endif // defined(VOLTA_MMA_AVAILABLE)
++}
++
++// Picks the Volta tensor core path for a dp4a-layout vec_dot when the tile shape allows it (used inside
++// ggml_cuda_mmq_get_util_funcs, where type, J, fallback, prec_src1 and has_fusion are in scope).
++// GGML_CUDA_MMQ_NO_VOLTA_MMA disables it at build time for A/B tests.
++#if defined(VOLTA_MMA_AVAILABLE) && !defined(GGML_CUDA_MMQ_NO_VOLTA_MMA)
++#define GGML_CUDA_MMQ_VOLTA_PICK(name)                                                                                    \
++    (!has_fusion && ggml_cuda_mmq_volta_ok<type, J, fallback>() ?                                                         \
++        ggml_cuda_mmq_vec_dot_##name##_volta<type, J, fallback> : ggml_cuda_mmq_vec_dot_##name##_dp4a<type, J, fallback>), \
++    (!has_fusion && ggml_cuda_mmq_volta_ok<type, J, fallback>() ?                                                         \
++        ggml_cuda_mmq_write_back_volta<type, J, fallback, prec_src1> : ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>)
++#else
++#define GGML_CUDA_MMQ_VOLTA_PICK(name)                                                                                    \
++    ggml_cuda_mmq_vec_dot_##name##_dp4a<type, J, fallback>, ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>
++#endif
+diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+index 3bf2def..f280c4a 100644
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -460,6 +460,7 @@ static __device__ __forceinline__ const block_t * ggml_cuda_mmq_x_row(
+ 
+ #include "mmq-load-tiles.cuh"
+ #include "mmq-vec-dot.cuh"
++#include "mmq-volta.cuh"
+ 
+ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __device__ __forceinline__ void ggml_cuda_mmq_write_back_dp4a(
+         const float * __restrict__ sum, const int32_t * __restrict__ ids_dst, float * __restrict__ dst,
+@@ -605,14 +606,12 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
+                 return ggml_cuda_mmq_util_funcs(
+                     VDR_Q1_0_Q8_1_MMQ,
+                     ggml_cuda_mmq_load_tiles_q1_0<type, J, fallback>,
+-                    ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a<type, J, fallback>,
+-                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
++                    GGML_CUDA_MMQ_VOLTA_PICK(q8_0_q8_1));
+             case GGML_TYPE_Q2_0:
+                 return ggml_cuda_mmq_util_funcs(
+                     VDR_Q2_0_Q8_1_MMQ,
+                     ggml_cuda_mmq_load_tiles_q2_0<type, J, fallback>,
+-                    ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a<type, J, fallback>,
+-                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
++                    GGML_CUDA_MMQ_VOLTA_PICK(q8_0_q8_1));
+             case GGML_TYPE_Q4_0:
+                 return ggml_cuda_mmq_util_funcs(
+                     VDR_Q4_0_Q8_1_MMQ,
+@@ -629,20 +628,17 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
+                 return ggml_cuda_mmq_util_funcs(
+                     VDR_Q5_0_Q8_1_MMQ,
+                     ggml_cuda_mmq_load_tiles_q5_0<type, J, fallback>,
+-                    ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a<type, J, fallback>,
+-                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
++                    GGML_CUDA_MMQ_VOLTA_PICK(q8_0_q8_1));
+             case GGML_TYPE_Q5_1:
+                 return ggml_cuda_mmq_util_funcs(
+                     VDR_Q5_1_Q8_1_MMQ,
+                     ggml_cuda_mmq_load_tiles_q5_1<type, J, fallback>,
+-                    ggml_cuda_mmq_vec_dot_q8_1_q8_1_dp4a<type, J, fallback>,
+-                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
++                    GGML_CUDA_MMQ_VOLTA_PICK(q8_1_q8_1));
+             case GGML_TYPE_Q8_0:
+                 return ggml_cuda_mmq_util_funcs(
+                     VDR_Q8_0_Q8_1_MMQ,
+                     ggml_cuda_mmq_load_tiles_q8_0<type, J, fallback, false>,
+-                    ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a<type, J, fallback>,
+-                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
++                    GGML_CUDA_MMQ_VOLTA_PICK(q8_0_q8_1));
+ // ---------------------------------------------------------------------------------------------
+             case GGML_TYPE_Q2_K:
+                 return ggml_cuda_mmq_util_funcs(
+@@ -660,8 +656,7 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
+                 return ggml_cuda_mmq_util_funcs(
+                     VDR_Q4_K_Q8_1_MMQ,
+                     ggml_cuda_mmq_load_tiles_q4_K<type, J, fallback, false>,
+-                    ggml_cuda_mmq_vec_dot_q4_K_q8_1_dp4a<type, J, fallback>,
+-                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
++                    GGML_CUDA_MMQ_VOLTA_PICK(q4_K_q8_1));
+             case GGML_TYPE_Q5_K:
+                 return ggml_cuda_mmq_util_funcs(
+                     VDR_Q5_K_Q8_1_MMQ,
+@@ -679,63 +674,53 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
+                 return ggml_cuda_mmq_util_funcs(
+                     VDR_IQ1_S_Q8_1_MMQ,
+                     ggml_cuda_mmq_load_tiles_iq1_s<type, J, fallback>,
+-                    ggml_cuda_mmq_vec_dot_q8_1_q8_1_dp4a<type, J, fallback>,
+-                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
++                    GGML_CUDA_MMQ_VOLTA_PICK(q8_1_q8_1));
+             case GGML_TYPE_IQ2_XXS:
+                 return ggml_cuda_mmq_util_funcs(
+                     VDR_IQ2_XXS_Q8_1_MMQ,
+                     ggml_cuda_mmq_load_tiles_iq2_xxs<type, J, fallback>,
+-                    ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a<type, J, fallback>,
+-                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
++                    GGML_CUDA_MMQ_VOLTA_PICK(q8_0_q8_1));
+             case GGML_TYPE_IQ2_XS:
+                 return ggml_cuda_mmq_util_funcs(
+                     VDR_IQ2_XS_Q8_1_MMQ,
+                     ggml_cuda_mmq_load_tiles_iq2_xs<type, J, fallback>,
+-                    ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a<type, J, fallback>,
+-                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
++                    GGML_CUDA_MMQ_VOLTA_PICK(q8_0_16_q8_1));
+             case GGML_TYPE_IQ2_S:
+                 return ggml_cuda_mmq_util_funcs(
+                     VDR_IQ2_S_Q8_1_MMQ,
+                     ggml_cuda_mmq_load_tiles_iq2_s<type, J, fallback>,
+-                    ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a<type, J, fallback>,
+-                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
++                    GGML_CUDA_MMQ_VOLTA_PICK(q8_0_16_q8_1));
+             case GGML_TYPE_IQ3_XXS:
+                 return ggml_cuda_mmq_util_funcs(
+                     VDR_IQ3_XXS_Q8_1_MMQ,
+                     ggml_cuda_mmq_load_tiles_iq3_xxs<type, J, fallback>,
+-                    ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a<type, J, fallback>,
+-                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
++                    GGML_CUDA_MMQ_VOLTA_PICK(q8_0_q8_1));
+             case GGML_TYPE_IQ3_S:
+                 return ggml_cuda_mmq_util_funcs(
+                     VDR_IQ3_S_Q8_1_MMQ,
+                     ggml_cuda_mmq_load_tiles_iq3_s<type, J, fallback>,
+-                    ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a<type, J, fallback>,
+-                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
++                    GGML_CUDA_MMQ_VOLTA_PICK(q8_0_q8_1));
+             case GGML_TYPE_IQ4_XS:
+                 return ggml_cuda_mmq_util_funcs(
+                     VDR_IQ4_XS_Q8_1_MMQ,
+                     ggml_cuda_mmq_load_tiles_iq4_xs<type, J, fallback, false>,
+-                    ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a<type, J, fallback>,
+-                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
++                    GGML_CUDA_MMQ_VOLTA_PICK(q8_0_q8_1));
+             case GGML_TYPE_IQ4_NL:
+                 return ggml_cuda_mmq_util_funcs(
+                     VDR_IQ4_NL_Q8_1_MMQ,
+                     ggml_cuda_mmq_load_tiles_iq4_nl<type, J, fallback>,
+-                    ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a<type, J, fallback>,
+-                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
++                    GGML_CUDA_MMQ_VOLTA_PICK(q8_0_q8_1));
+ // ---------------------------------------------------------------------------------------------
+             case GGML_TYPE_MXFP4:
+                 return ggml_cuda_mmq_util_funcs(
+                     VDR_MXFP4_Q8_1_MMQ,
+                     ggml_cuda_mmq_load_tiles_mxfp4<type, J, fallback>,
+-                    ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a<type, J, fallback>,
+-                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
++                    GGML_CUDA_MMQ_VOLTA_PICK(q8_0_q8_1));
+             case GGML_TYPE_NVFP4:
+                 return ggml_cuda_mmq_util_funcs(
+                     VDR_NVFP4_Q8_1_MMQ,
+                     ggml_cuda_mmq_load_tiles_nvfp4<type, J, fallback, prec_src1, false>,
+-                    ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a<type, J, fallback>,
+-                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
++                    GGML_CUDA_MMQ_VOLTA_PICK(q8_0_16_q8_1));
+             default:
+                 return ggml_cuda_mmq_util_funcs(1, nullptr, nullptr, nullptr);
+         }
+-- 
+2.53.0
+
