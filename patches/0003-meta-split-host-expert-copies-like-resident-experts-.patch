@@ -1,0 +1,109 @@
+From 414ff8fb43f780774622f1fd537d5489618bac81 Mon Sep 17 00:00:00 2001
+From: Pablo Soage <p.soage@udc.es>
+Date: Fri, 4 Dec 2026 18:20:39 +0100
+Subject: [PATCH 3/3] meta: split host-expert copies like resident experts;
+ padding-aware chunk uploads; broadcast off by default
+
+---
+ ggml/src/ggml-backend-meta.cpp | 53 ++++++++++++++++++++++++++++------
+ 1 file changed, 44 insertions(+), 9 deletions(-)
+
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index aa49046..ac6d976 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -975,10 +975,33 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+         if (ggml_nelements(tensor) == 0) {
+             return {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
+         }
+-        if (ggml_backend_buffer_get_usage(tensor->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE && tensor->view_src == nullptr) {
++        // scheduler copies of host expert weights are named "<backend>#<weight name>#<copy>"
++        static const bool mirror_copies = getenv("GGML_META_MIRROR_COPIES") != nullptr;
++        const bool is_weight = ggml_backend_buffer_get_usage(tensor->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE && tensor->view_src == nullptr;
++        ggml_tensor weight_copy_alias;
++        bool is_weight_copy = false;
++        if (!is_weight && !mirror_copies && tensor->view_src == nullptr && tensor->op == GGML_OP_NONE) {
++            const std::string name = tensor->name;
++            const size_t a = name.find('#');
++            const size_t b = name.rfind('#');
++            if (a != std::string::npos && b > a + 1) {
++                const std::string orig = name.substr(a + 1, b - a - 1);
++                static const std::string suffix = "_exps.weight";
++                if (orig.size() > suffix.size() && orig.compare(orig.size() - suffix.size(), suffix.size(), suffix) == 0) {
++                    weight_copy_alias = *tensor;
++                    ggml_set_name(&weight_copy_alias, orig.c_str());
++                    is_weight_copy = true;
++                }
++            }
++        }
++        if (is_weight || is_weight_copy) {
+             ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
+             const ggml_backend_meta_device_context * dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
+-            ggml_backend_meta_split_state ret = dev_ctx->get_split_state(tensor, dev_ctx->get_split_state_ud);
++            ggml_backend_meta_split_state ret = dev_ctx->get_split_state(is_weight_copy ? &weight_copy_alias : tensor, dev_ctx->get_split_state_ud);
++            if (is_weight_copy && !(ret.axis >= 0 && ret.axis < GGML_MAX_DIMS && ret.n_segments == 1 && ret.nr[0] == 1)) {
++                // only plain single-segment splits are supported for copies (set_tensor_async with offsets)
++                return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
++            }
+             if (ret.axis >= 0 && ret.axis < GGML_MAX_DIMS) {
+                 const int64_t granularity = ret.axis == GGML_BACKEND_SPLIT_AXIS_0 ? ggml_blck_size(tensor->type) : 1;
+                 int64_t ne_sum = 0;
+@@ -2176,7 +2199,6 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
+     GGML_ASSERT(split_state.n_segments == 1);
+     GGML_ASSERT(split_state.nr[0]      == 1);
+     const bool whole = split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED || split_state.axis == GGML_BACKEND_SPLIT_AXIS_NONE;
+-    GGML_ASSERT(whole || offset == 0);
+     GGML_ASSERT(whole || ggml_is_contiguous(tensor));
+ 
+     switch (split_state.axis) {
+@@ -2184,11 +2206,14 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
+         case GGML_BACKEND_SPLIT_AXIS_1:
+         case GGML_BACKEND_SPLIT_AXIS_2: {
+             // Exploit that tensors are contiguous to splice it with simple tensors as "chunks".
++            // A range of whole chunks (e.g. a run of experts) maps to the same chunk range of every simple tensor.
++            // A partial trailing chunk (llama.cpp copies up to 512 bytes past the last expert so that MMQ never
++            // reads NaN padding) is applied as the same leading bytes of each simple tensor's next chunk.
+             const size_t chunk_size_full = tensor->nb[split_state.axis + 1];
+             GGML_ASSERT(offset % chunk_size_full == 0);
+-            GGML_ASSERT(size   % chunk_size_full == 0);
+-            const int64_t i_start =  offset        /chunk_size_full;
+-            const int64_t i_stop  = (offset + size)/chunk_size_full;
++            const int64_t i_start  = offset/chunk_size_full;
++            const int64_t n_chunks = size/chunk_size_full;
++            const size_t  rem      = size % chunk_size_full;
+             size_t offset_j = 0;
+             for (size_t j = 0; j < n_backends; j++){
+                 ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
+@@ -2197,8 +2222,18 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
+                 if (chunk_size_j == 0) {
+                     continue;
+                 }
+-                ggml_backend_tensor_set_2d_async(simple_backend, simple_tensor, (const char *) data + offset_j, offset, chunk_size_j,
+-                    i_stop - i_start, chunk_size_j, chunk_size_full);
++                if (n_chunks > 0) {
++                    ggml_backend_tensor_set_2d_async(simple_backend, simple_tensor, (const char *) data + offset_j, i_start*chunk_size_j, chunk_size_j,
++                        n_chunks, chunk_size_j, chunk_size_full);
++                }
++                if (rem > 0) {
++                    const size_t dst_off = (i_start + n_chunks)*chunk_size_j;
++                    const size_t n_extra = std::min(rem, chunk_size_j);
++                    if (dst_off + n_extra <= ggml_nbytes(simple_tensor)) {
++                        ggml_backend_tensor_set_async(simple_backend, simple_tensor,
++                            (const char *) data + n_chunks*chunk_size_full + offset_j, dst_off, n_extra);
++                    }
++                }
+                 offset_j += chunk_size_j;
+             }
+             GGML_ASSERT(offset_j == chunk_size_full);
+@@ -2208,7 +2243,7 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
+             // then broadcast device-to-device. The GPUs usually share one PCIe uplink, peer links are faster.
+             static const size_t bcast_min = [] {
+                 const char * v = getenv("GGML_META_BCAST_MIN");
+-                return v ? (size_t) atoll(v) : (size_t) 1 << 20;
++                return v ? (size_t) atoll(v) : (size_t) 0; // off by default: measured slower than 4 direct uploads
+             }();
+             ggml_backend_t b0 = ggml_backend_meta_simple_backend(backend, 0);
+             ggml_tensor *  t0 = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
+-- 
+2.53.0
+
