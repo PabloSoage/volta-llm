@@ -31,6 +31,9 @@ Volta still has a lot to offer: 900 GB/s HBM2, FP16 tensor cores and NVLink. Two
 | 0003 | **Split host-expert copies.** When the scheduler uploads host experts for a large batch, the copy is split across the GPUs exactly like experts resident in VRAM, instead of replicated. Each GPU moves and multiplies only its slice, so PCIe traffic is 1× and the MoE compute runs 4-way in parallel. |
 | 0004 | **MMQ on Volta tensor cores.** Volta has no int8 MMA, so upstream runs quantized matmuls (all MoE layers, and dense layers below 64 tokens) on dp4a. The q8_0, q8_0_16, q8_1 and q4_K dot products now convert the int8 tiles to fp16 exactly (byte_perm trick, sums stay below 2^24) and use HMMA `m8n8k4`. MoE matmuls on q4_K/q8_0 are 8–16% faster; whole-model prefill on GLM gains 3%, because uploads of host experts dominate there. `GGML_CUDA_MMQ_NO_VOLTA_MMA` builds the old path. |
 
+| 0005 | **Weight prefetch for host experts.** With `GGML_SCHED_WEIGHT_PREFETCH_MB=N`, the scheduler opens a second stream per GPU with a slot of up to N MiB. While one split computes, it uploads the host weights of the next split into that slot, then copies them device-to-device into place. Batches below `GGML_SCHED_WEIGHT_PREFETCH_MIN_TOKENS` (default 512) keep the normal path, which uploads only the experts in use. Off by default. GLM prefill with 900 MiB: +12 %, greedy output unchanged. |
+| 0006 | **AVX-512 CPU kernels for the expert types.** Adds AVX-512BW dot products for iq3_xxs, iq3_s, iq2_s, iq4_xs and q5_1: grid gathers, sign bits applied as byte masks, 64 weights per step. Per core: iq3_s 2.26×, iq3_xxs 2.19×, iq2_s 1.43×, q5_1 1.14×, iq4_xs 1.08×, with results identical to AVX2. GLM token generation with 26 threads: 11.3 → 11.9 t/s (+5 %). Most of the time is spent outside these kernels. q4_K stays on AVX2, because the 512-bit version measured slower. |
+
 Runtime switches for A/B testing: `GGML_META_NO_OFFLOAD=1`, `GGML_META_NO_EVENTS=1`, `GGML_META_MIRROR_COPIES=1`.
 
 ## Results
@@ -97,6 +100,7 @@ scripts/bench.sh model.gguf out.log -sm tensor -ngl 99 -ncmoe 28 -ot per_layer_t
 - **No int8 tensor cores.** The tensor cores are FP16 only (HMMA m8n8k4). Quantized MoE matmuls (MMQ) use dp4a, while dense layers use cuBLAS FP16 on the tensor cores.
 - **No FlashAttention-2/3.** They do not support sm_70. llama.cpp's own MMA flash-attention kernels do, and patch 0001 builds on them.
 - **No FP64 shortcut.** The FP64 units cannot do packed FP16. Decode is bound by memory bandwidth anyway, not by FLOPs.
+- **Threads.** With experts in RAM, token generation is CPU-bound: on GLM, the expert dot products take about half of the CPU time, and the rest is threads waiting on each other and on the GPUs. It peaks at one thread per physical core of one socket (26 on 2× 26-core Skylake-SP): 11.9 t/s. With 52 threads it drops to 10.1, and with all 104 hyperthreads to 9.3. `--numa distribute` changes nothing measurable.
 - **One shared uplink.** In this class of 4-GPU NVLink nodes, all GPUs usually share one PCIe x16 uplink to the CPU. That uplink is the ceiling for host-expert uploads, and it is why the ubatch size matters.
 
 ## License
