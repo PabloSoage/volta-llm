@@ -1,3 +1,6 @@
 llama.cpp/
 dist/
 *.log
+
+# Private Spanish docs repo (volta-llm-docs), nested here on the owner's machine
+docs-repo/
