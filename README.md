@@ -26,7 +26,7 @@ Volta still has a lot to offer: 900 GB/s HBM2, FP16 tensor cores and NVLink. Two
 
 | # | What it does |
 |---|---|
-| 0001 | **Sparse flash attention on Volta.** Builds the sparse gather for 512-wide heads on the Volta MMA kernel: 4×8 and 8×8 tiles, since Volta needs ≥ 32 columns. Routes decode (1–4 queries) through the sparse 4×8 kernel, and adds a 4-query group to the mask compaction kernel. Adds GLM-shaped `test-backend-ops` cases. |
+| 0001 | **Sparse flash attention on Volta.** Builds the sparse gather for 512-wide heads on the Volta MMA kernel: 4×8 and 8×8 tiles, since Volta needs ≥ 32 columns. Routes decode (1–4 queries) through the sparse 4×8 kernel, and adds a 4-query group to the mask compaction kernel. The same 4×8 tile covers 256-wide heads with 8 Q heads per K head (Qwen4-35B-A3B): there it is only used from 8× the selected rows (64K cells at top-k 2048), because the dense kernels are faster below that. Adds GLM- and Qwen4-shaped `test-backend-ops` cases. |
 | 0002 | **Meta backend: offload, events, partial uploads.** The tensor-split device forwards `offload_op` to its GPUs and gets one event per GPU. Async set/get accept offsets and non-contiguous views on replicated tensors. An optional NVLink broadcast of replicated uploads (`GGML_META_BCAST_MIN`) is kept for experiments; it is off by default because it measured slower than direct uploads. A matmul is not offloaded when its input comes from a matmul that stays on the CPU (weights repacked for the CPU, e.g. with `--no-host`), and the expert-copy callback uploads the union of the experts every GPU's router picked, which can differ on GPUs of different architectures. |
 | 0003 | **Split host-expert copies.** When the scheduler uploads host experts for a large batch, the copy is split across the GPUs exactly like experts resident in VRAM, instead of replicated. Each GPU moves and multiplies only its slice, so PCIe traffic is 1× and the MoE compute runs 4-way in parallel. |
 | 0004 | **MMQ on Volta tensor cores.** Volta has no int8 MMA, so upstream runs quantized matmuls (all MoE layers, and dense layers below 64 tokens) on dp4a. The q8_0, q8_0_16, q8_1 and q4_K dot products now convert the int8 tiles to fp16 exactly (byte_perm trick, sums stay below 2^24) and use HMMA `m8n8k4`. MoE matmuls on q4_K/q8_0 are 8–16% faster; whole-model prefill on GLM gains 3%, because uploads of host experts dominate there. `GGML_CUDA_MMQ_NO_VOLTA_MMA` builds the old path. |
@@ -62,6 +62,15 @@ Runtime switches for A/B testing: `GGML_META_NO_OFFLOAD=1`, `GGML_META_NO_EVENTS
 
 Tensor split is now the fastest way to ingest a prompt with this model. For very long contexts, layer split still decodes faster and needs less VRAM per GPU, so both recipes are provided.
 
+**Qwen4-35B-A3B attention shape** (256-wide heads, 8 Q heads per K head, 2048 selected keys), one V100. Kernel time per decode step in µs, dense → sparse:
+
+| KV cells | f16, 1 query | f16, 3 queries | q8_0, 1 query | q8_0, 3 queries |
+|---|---|---|---|---|
+| 64K | 328 → 217 | 388 → 238 | 348 → 256 | 918 → 311 |
+| 128K | 639 → 329 | 739 → 359 | 688 → 372 | 1799 → 432 |
+
+These are `test-backend-ops perf` times measured on a newer llama.cpp base (`e80a04c`), not end-to-end tokens/s. The pinned base may differ, mostly for q8_0.
+
 **Dense models that fit in VRAM** (Qwen3.8-27B Q8_0) are unaffected: tensor split gives 3148 pp / 57.1 tg, against 3194 / 57.0 upstream. For reference, layer split on the same model gives 1958 / 25.6.
 
 ## Getting it
@@ -77,7 +86,7 @@ cd volta-llm-*/ && ./test-backend-ops -o FLASH_ATTN_EXT -b CUDA0   # optional se
 
 ```bash
 scripts/build.sh      # clones llama.cpp at the pinned commit, applies patches/, builds for sm_70
-scripts/test.sh       # FLASH_ATTN_EXT vs CPU, including the GLM sparse-attention shapes
+scripts/test.sh       # FLASH_ATTN_EXT vs CPU, including the GLM and Qwen4 sparse-attention shapes
 ```
 
 ## Running
