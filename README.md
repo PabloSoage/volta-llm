@@ -117,6 +117,9 @@ This is made in spare time and given away. If it is useful to you, you can
 [buy me a coffee on Ko-fi](https://ko-fi.com/pablosoage) or
 [sponsor me on GitHub](https://github.com/sponsors/PabloSoage). Nothing is locked behind it.
 
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-FF6433?style=for-the-badge&logo=kofi&logoColor=white)](https://ko-fi.com/pablosoage)
+[![GitHub Sponsors](https://img.shields.io/badge/GitHub_Sponsors-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/PabloSoage)
+
 ## License
 
 MIT, like llama.cpp, whose code the patches modify. The release bundle includes NVIDIA CUDA runtime and cuBLAS libraries (redistributed under the CUDA EULA) and NCCL (BSD-3-Clause).
