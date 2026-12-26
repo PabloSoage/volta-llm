@@ -111,6 +111,11 @@ scripts/bench.sh model.gguf out.log -sm tensor -ngl 99 -ncmoe 28 -ot per_layer_t
 - **Threads.** With experts in RAM, token generation is CPU-bound: on GLM, the expert dot products take about half of the CPU time, and the rest is threads waiting on each other and on the GPUs. It peaks at one thread per physical core of one socket (26 on 2× 26-core Skylake-SP): 11.9 t/s. With 52 threads it drops to 10.1, and with all 104 hyperthreads to 9.3. `--numa distribute` changes nothing measurable.
 - **One shared uplink.** In this class of 4-GPU NVLink nodes, all GPUs usually share one PCIe x16 uplink to the CPU. That uplink is the ceiling for host-expert uploads, and it is why the ubatch size matters.
 
+## Support
+
+This is made in spare time and given away. If it is useful to you, you can
+[buy me a coffee on Ko-fi](https://ko-fi.com/pablosoage). Nothing is locked behind it.
+
 ## License
 
 MIT, like llama.cpp, whose code the patches modify. The release bundle includes NVIDIA CUDA runtime and cuBLAS libraries (redistributed under the CUDA EULA) and NCCL (BSD-3-Clause).
